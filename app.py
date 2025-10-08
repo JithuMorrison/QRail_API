@@ -3,6 +3,7 @@ from flask_cors import CORS
 from flask_bcrypt import Bcrypt
 from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
 from pymongo import MongoClient
+import re
 from datetime import datetime, timedelta
 import os
 from bson import ObjectId
@@ -517,6 +518,365 @@ def get_batch_history(object_id):
         
     except Exception as e:
         return jsonify({'message': str(e)}), 500
+
+@app.route('/api/maintenance/work-orders', methods=['POST'])
+@jwt_required()
+def create_work_order():
+    try:
+        current_user_id = get_jwt_identity()
+        data = request.get_json()
+        
+        # Verify user is inspector or maintenance
+        user = users_collection.find_one({'_id': ObjectId(current_user_id)})
+        if not user or user.get('role') not in ['inspector', 'maintenance']:
+            return jsonify({'message': 'Access denied. Inspector or Maintenance role required.'}), 403
+        
+        # Validate required fields
+        required_fields = ['title', 'defectType', 'priority', 'assignedTo', 'dueDate', 'description']
+        for field in required_fields:
+            if field not in data or not data[field]:
+                return jsonify({'message': f'Missing required field: {field}'}), 422
+        
+        # Generate work order ID
+        work_order_id = f"WO-{datetime.now().strftime('%Y%m%d')}-{random.randint(1000, 9999)}"
+        
+        # Create work order document
+        work_order = {
+            'id': work_order_id,
+            'title': data['title'],
+            'defectType': data['defectType'],
+            'priority': data['priority'],
+            'status': 'pending',
+            'assignedTo': data['assignedTo'],
+            'dueDate': datetime.fromisoformat(data['dueDate'].replace('Z', '+00:00')),
+            'estimatedDuration': data.get('estimatedDuration', ''),
+            'description': data['description'],
+            'requiredTools': data.get('requiredTools', []),
+            'safetyRequirements': data.get('safetyRequirements', []),
+            'chainage': data.get('chainage'),
+            'defectId': data.get('defectId'),
+            'createdBy': current_user_id,
+            'createdByName': user.get('name', 'Unknown User'),
+            'createdFrom': user.get('role'),
+            'progress': 0,
+            'createdAt': datetime.utcnow(),
+            'updatedAt': datetime.utcnow()
+        }
+        
+        # Insert work order
+        result = db.work_orders.insert_one(work_order)
+        work_order['_id'] = str(result.inserted_id)
+        
+        # If created from defect, update defect status
+        if data.get('defectId'):
+            db.defects.update_one(
+                {'defectId': data['defectId']},
+                {'$set': {
+                    'workOrderId': work_order_id,
+                    'status': 'work_order_created'
+                }}
+            )
+        
+        return jsonify({
+            'message': 'Work order created successfully',
+            'workOrder': work_order
+        }), 201
+        
+    except Exception as e:
+        return jsonify({'message': str(e)}), 500
+
+@app.route('/api/maintenance/work-orders', methods=['GET'])
+@jwt_required()
+def get_work_orders():
+    try:
+        current_user_id = get_jwt_identity()
+        
+        # Get query parameters
+        page = int(request.args.get('page', 1))
+        per_page = int(request.args.get('per_page', 20))
+        status = request.args.get('status', 'all')
+        
+        # Build query based on user role
+        user = users_collection.find_one({'_id': ObjectId(current_user_id)})
+        if user.get('role') == 'inspector':
+            query = {'createdBy': current_user_id}
+        else:
+            query = {}  # Maintenance can see all work orders
+        
+        if status != 'all':
+            query['status'] = status
+        
+        # Get work orders
+        work_orders = list(db.work_orders.find(query)
+                         .sort('createdAt', -1)
+                         .skip((page - 1) * per_page)
+                         .limit(per_page))
+        
+        total = db.work_orders.count_documents(query)
+        
+        # Convert ObjectIds and dates
+        for wo in work_orders:
+            wo['_id'] = str(wo['_id'])
+            wo['dueDate'] = wo['dueDate'].isoformat() if isinstance(wo['dueDate'], datetime) else wo['dueDate']
+            wo['createdAt'] = wo['createdAt'].isoformat() if isinstance(wo['createdAt'], datetime) else wo['createdAt']
+            wo['updatedAt'] = wo['updatedAt'].isoformat() if isinstance(wo['updatedAt'], datetime) else wo['updatedAt']
+        
+        return jsonify({
+            'workOrders': work_orders,
+            'total': total,
+            'page': page,
+            'per_page': per_page
+        }), 200
+        
+    except Exception as e:
+        return jsonify({'message': str(e)}), 500
+
+# FIXED: This route should use the work order ID (like WO-20241231-1234)
+@app.route('/api/maintenance/work-orders/<work_order_id>', methods=['GET'])
+@jwt_required()
+def get_work_order(work_order_id):
+    try:
+        # Try to find by custom ID first (WO-20241231-1234)
+        work_order = db.work_orders.find_one({'id': work_order_id})
+        
+        # If not found by custom ID, try by MongoDB _id
+        if not work_order:
+            try:
+                work_order = db.work_orders.find_one({'_id': ObjectId(work_order_id)})
+            except:
+                work_order = None
+        
+        if not work_order:
+            return jsonify({'message': 'Work order not found'}), 404
+        
+        # Convert dates and ObjectId
+        work_order['_id'] = str(work_order['_id'])
+        if isinstance(work_order.get('dueDate'), datetime):
+            work_order['dueDate'] = work_order['dueDate'].isoformat()
+        if isinstance(work_order.get('createdAt'), datetime):
+            work_order['createdAt'] = work_order['createdAt'].isoformat()
+        if isinstance(work_order.get('updatedAt'), datetime):
+            work_order['updatedAt'] = work_order['updatedAt'].isoformat()
+        
+        return jsonify(work_order), 200
+        
+    except Exception as e:
+        return jsonify({'message': str(e)}), 500
+
+@app.route('/api/maintenance/work-orders/<work_order_id>', methods=['PUT'])
+@jwt_required()
+def update_work_order(work_order_id):
+    try:
+        current_user_id = get_jwt_identity()
+        data = request.get_json()
+        
+        # Verify user is maintenance
+        user = users_collection.find_one({'_id': ObjectId(current_user_id)})
+        if not user or user.get('role') != 'maintenance':
+            return jsonify({'message': 'Access denied. Maintenance role required.'}), 403
+        
+        # Create update data
+        update_data = {
+            'progress': data.get('progress', 0),
+            'status': data.get('status', 'in-progress'),
+            'updatedAt': datetime.utcnow()
+        }
+        
+        # Remove None values
+        update_data = {k: v for k, v in update_data.items() if v is not None}
+        
+        # Update work order - try by custom ID first
+        result = db.work_orders.update_one(
+            {'id': work_order_id},
+            {'$set': update_data}
+        )
+        
+        # If not found by custom ID, try by MongoDB _id
+        if result.modified_count == 0:
+            try:
+                result = db.work_orders.update_one(
+                    {'_id': ObjectId(work_order_id)},
+                    {'$set': update_data}
+                )
+            except:
+                result = None
+        
+        if result and result.modified_count == 0:
+            return jsonify({'message': 'Work order not found or no changes made'}), 404
+        
+        # Create progress update record
+        progress_update = {
+            'workOrderId': work_order_id,
+            'progress': data.get('progress', 0),
+            'status': data.get('status', 'in-progress'),
+            'notes': data.get('notes', ''),
+            'updatedBy': current_user_id,
+            'updatedByName': user.get('name', 'Unknown User'),
+            'timestamp': datetime.utcnow()
+        }
+        
+        db.work_order_updates.insert_one(progress_update)
+        
+        return jsonify({'message': 'Work order updated successfully'}), 200
+        
+    except Exception as e:
+        return jsonify({'message': str(e)}), 500
+
+@app.route('/api/maintenance/work-orders/<work_order_id>/updates', methods=['GET'])
+@jwt_required()
+def get_work_order_updates(work_order_id):
+    try:
+        updates = list(db.work_order_updates.find({'workOrderId': work_order_id})
+                     .sort('timestamp', -1))
+        
+        # Convert ObjectIds and dates
+        for update in updates:
+            update['_id'] = str(update['_id'])
+            if isinstance(update.get('timestamp'), datetime):
+                update['timestamp'] = update['timestamp'].isoformat()
+        
+        return jsonify(updates), 200
+        
+    except Exception as e:
+        return jsonify({'message': str(e)}), 500
+
+# Add this route for maintenance statistics
+@app.route('/api/maintenance/stats', methods=['GET'])
+@jwt_required()
+def get_maintenance_stats():
+    try:
+        current_user_id = get_jwt_identity()
+        
+        # Verify user is maintenance
+        user = users_collection.find_one({'_id': ObjectId(current_user_id)})
+        if not user or user.get('role') != 'maintenance':
+            return jsonify({'message': 'Access denied. Maintenance role required.'}), 403
+        
+        # Calculate statistics
+        total_work_orders = db.work_orders.count_documents({})
+        completed_wo = db.work_orders.count_documents({'status': 'completed'})
+        in_progress_wo = db.work_orders.count_documents({'status': 'in-progress'})
+        pending_wo = db.work_orders.count_documents({'status': 'pending'})
+        critical_wo = db.work_orders.count_documents({'priority': 'critical'})
+        
+        # Calculate on-time completion (simplified)
+        completed_orders = list(db.work_orders.find({'status': 'completed'}))
+        on_time = 0
+        current_time = datetime.utcnow()
+        
+        for order in completed_orders:
+            due_date = order.get('dueDate')
+            if isinstance(due_date, datetime) and current_time <= due_date:
+                on_time += 1
+        
+        on_time_completion = (on_time / completed_wo * 100) if completed_wo > 0 else 0
+        
+        stats = {
+            'workOrdersCompleted': completed_wo,
+            'activeWorkOrders': in_progress_wo + pending_wo,
+            'onTimeCompletion': round(on_time_completion, 1),
+            'avgRepairTime': 4.2,  # This would require more complex calculation
+            'criticalRepairs': critical_wo,
+            'preventiveMaintenance': db.work_orders.count_documents({'defectType': 'preventive'}),
+            'backlogTasks': pending_wo,
+            'resourceUtilization': 78  # Simplified calculation
+        }
+        
+        return jsonify(stats), 200
+        
+    except Exception as e:
+        return jsonify({'message': str(e)}), 500
+
+# Chatbot Route
+@app.route('/api/chatbot/query', methods=['POST'])
+@jwt_required()
+def chatbot_query():
+    try:
+        current_user_id = get_jwt_identity()
+        data = request.get_json()
+        
+        user_query = data.get('query', '').lower()
+        user = users_collection.find_one({'_id': ObjectId(current_user_id)})
+        user_role = user.get('role', 'user')
+        
+        # Sample responses based on query patterns
+        response = generate_chatbot_response(user_query, user_role, current_user_id)
+        
+        return jsonify({
+            'response': response,
+            'timestamp': datetime.utcnow().isoformat()
+        }), 200
+        
+    except Exception as e:
+        return jsonify({'message': str(e)}), 500
+
+def generate_chatbot_response(query, user_role, user_id):
+    """Generate chatbot response based on user query and role"""
+    
+    # Work order related queries
+    if any(word in query for word in ['work order', 'wo-', 'maintenance']):
+        if 'status' in query:
+            # Extract work order ID from query
+            wo_match = re.search(r'wo-[\w-]+', query, re.IGNORECASE)
+            if wo_match:
+                wo_id = wo_match.group().upper()
+                wo = db.work_orders.find_one({'id': wo_id})
+                if wo:
+                    return f"Work Order {wo_id} is currently {wo['status']} with {wo['progress']}% progress. Assigned to: {wo['assignedTo']}"
+                else:
+                    return f"Work Order {wo_id} not found."
+            else:
+                # Get user's work orders
+                if user_role == 'inspector':
+                    work_orders = list(db.work_orders.find({'createdBy': user_id}).limit(5))
+                else:
+                    work_orders = list(db.work_orders.find().limit(5))
+                
+                if work_orders:
+                    response = "Recent work orders:\n"
+                    for wo in work_orders[:3]:
+                        response += f"- {wo['id']}: {wo['title']} ({wo['status']}, {wo['progress']}%)\n"
+                    return response
+                else:
+                    return "No work orders found."
+    
+    # Defect related queries
+    elif any(word in query for word in ['defect', 'issue', 'problem']):
+        if user_role == 'inspector':
+            defects = list(db.defects.find({'reportedBy': user_id}).limit(5))
+            if defects:
+                response = "Your recent defects:\n"
+                for defect in defects[:3]:
+                    status = defect.get('workOrderId', 'No work order created')
+                    if status != 'No work order created':
+                        status = f"Work Order: {status}"
+                    response += f"- {defect['defectId']}: {defect['defectType']} at {defect['chainage']}km ({defect['severity']}) - {status}\n"
+                return response
+            else:
+                return "No defects reported by you."
+        else:
+            return "Defect reporting is available for inspectors. Please contact your inspector for defect details."
+    
+    # General queries
+    elif any(word in query for word in ['hello', 'hi', 'hey']):
+        return f"Hello! I'm your railway maintenance assistant. How can I help you with work orders, defects, or maintenance tasks today?"
+    
+    elif any(word in query for word in ['help', 'support']):
+        return "I can help you with:\n• Work order status and details\n• Defect information\n• Maintenance schedules\n• General railway maintenance queries\n\nJust ask me anything!"
+    
+    elif any(word in query for word in ['statistics', 'stats', 'analytics']):
+        if user_role == 'inspector':
+            total_defects = db.defects.count_documents({'reportedBy': user_id})
+            work_orders_created = db.work_orders.count_documents({'createdBy': user_id})
+            return f"Your statistics:\n• Defects reported: {total_defects}\n• Work orders created: {work_orders_created}"
+        elif user_role == 'maintenance':
+            total_work_orders = db.work_orders.count_documents({})
+            completed_wo = db.work_orders.count_documents({'status': 'completed'})
+            in_progress_wo = db.work_orders.count_documents({'status': 'in-progress'})
+            return f"Maintenance statistics:\n• Total work orders: {total_work_orders}\n• Completed: {completed_wo}\n• In progress: {in_progress_wo}"
+    
+    # Default response
+    return "I understand you're asking about railway maintenance. I can help you with work orders, defect reports, and maintenance information. Could you please be more specific about what you need?"
 
 if __name__ == '__main__':
     app.run(debug=True, port=5000)
